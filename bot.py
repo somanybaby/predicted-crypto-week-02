@@ -51,6 +51,7 @@ MAX_OPEN_NOTIONAL = 9000.0
 TAKE_PROFIT = 0.0035
 STOP_LOSS = -0.0025
 MAX_HOLD_SECONDS = 45 * 60
+REENTRY_COOLDOWN_SECONDS = 300
 
 PROFIT_LOCK = 0.008
 LOSS_BRAKE = -0.004
@@ -123,14 +124,17 @@ def get_account():
 def get_positions():
     data = http_json(API_BASE + "/v1/positions", auth=True)
     if isinstance(data, dict):
-        return data.get("positions", []) or []
+        # The venue wraps the list in "items" (an earlier build read a
+        # "positions" key that never exists, so reconciliation silently
+        # saw an empty book all day). Accept either shape.
+        return data.get("items", None) or data.get("positions", []) or []
     return data or []
 
 
 def get_orders():
     data = http_json(API_BASE + "/v1/orders", auth=True)
     if isinstance(data, dict):
-        return data.get("orders", []) or []
+        return data.get("items", None) or data.get("orders", []) or []
     return data or []
 
 
@@ -150,6 +154,7 @@ class State:
         self.killed = False          # kill switch for this segment
         self.positions = {}          # symbol -> {qty, entry, since, notional}
         self.rsi_was_dipped = {}     # symbol -> bool
+        self.last_exit = {}          # symbol -> epoch of the last exit
         self.load()
 
     def load(self):
@@ -166,6 +171,7 @@ class State:
         self.killed = bool(data.get("killed", False))
         self.positions = data.get("positions", {}) or {}
         self.rsi_was_dipped = data.get("rsi_was_dipped", {}) or {}
+        self.last_exit = data.get("last_exit", {}) or {}
 
     def save(self):
         data = {
@@ -177,6 +183,7 @@ class State:
             "killed": self.killed,
             "positions": self.positions,
             "rsi_was_dipped": self.rsi_was_dipped,
+            "last_exit": self.last_exit,
         }
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -276,12 +283,15 @@ def reconcile(state):
             continue
         if pos.get("asset_class") not in (None, ASSET_CLASS):
             continue
-        entry = pos.get("avg_entry_price") or pos.get("entry_price") or pos.get("avg_price")
+        entry = (pos.get("avg_cost") or pos.get("avg_entry_price")
+                 or pos.get("entry_price") or pos.get("avg_price"))
+        basis = pos.get("cost_basis")
         held[symbol] = {
             "qty": qty,
             "entry": float(entry) if entry else None,
             "since": time.time(),
-            "notional": qty * float(entry) if entry else NOTIONAL_PER_TRADE,
+            "notional": (float(basis) if basis else
+                         qty * float(entry) if entry else NOTIONAL_PER_TRADE),
         }
     for symbol, info in held.items():
         if symbol in state.positions:
@@ -301,6 +311,7 @@ def flatten_all(state, reason):
         place_order(state, symbol, "sell", qty="%.10f" % info["qty"])
         log("FLATTEN %s reason=%s" % (symbol, reason))
         state.positions.pop(symbol, None)
+        state.last_exit[symbol] = time.time()
     state.save()
 
 
@@ -364,6 +375,7 @@ def check_exits(state, prices):
             place_order(state, symbol, "sell", qty="%.10f" % info["qty"])
             log("EXIT %s %s" % (symbol, reason))
             state.positions.pop(symbol, None)
+            state.last_exit[symbol] = time.time()
             state.save()
 
 
@@ -373,6 +385,8 @@ def check_entries(state):
     open_notional = sum(p.get("notional", 0.0) for p in state.positions.values())
     for symbol in SYMBOLS:
         if symbol in state.positions:
+            continue
+        if time.time() - state.last_exit.get(symbol, 0) < REENTRY_COOLDOWN_SECONDS:
             continue
         if open_notional + NOTIONAL_PER_TRADE > MAX_OPEN_NOTIONAL:
             return
