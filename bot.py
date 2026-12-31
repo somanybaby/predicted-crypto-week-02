@@ -8,14 +8,19 @@ score segment per UTC calendar day):
   and no shorting, so a liquidation is structurally impossible; the
   -100 liquidation floor can only be reached by ruin, which the small
   position sizes and the daily governor keep out of reach.
-* Entries on BTC-USD / ETH-USD / SOL-USD from Coinbase 1-minute
-  candles: EMA(9) crossing up through EMA(21) with RSI(14) below 70,
-  or RSI dipping to 35 or lower and recovering back above 35.
+* Entries on BTC-USD / ETH-USD / SOL-USD from Coinbase 5-minute
+  candles (v2, tightened 2027-01-01 after three straight small-loss
+  segments showed the 1-minute version over-traded: 466 fills of fee
+  drag): an EMA(9) cross up through EMA(21) only counts when RSI(14)
+  is between 50 and 65, price sits above EMA(50), and the cross gap
+  is at least 0.05%; or RSI dipping to 30 or lower and recovering
+  back above 35. At most 6 entries per UTC day, at most 3 per symbol,
+  and a 30-minute cooldown after any exit of the same symbol.
 * Fixed small size: 2500 USD notional per trade, at most one open
   position per symbol, at most 9000 USD open in total (account equity
   starts at 100,000 USD, so a single trade is 2.5% of equity, far
   under the 25% per-order platform cap).
-* Exits: take profit +0.35%, stop loss -0.25%, or 45 minutes held.
+* Exits: take profit +0.60%, stop loss -0.35%, or 4 hours held.
 * UTC-day governor: at +0.8% day return, lock profits (no new entries
   for the rest of the day); at -0.4%, brake (flatten everything, no
   new entries); at -1.5%, kill (flatten and stay out until tomorrow).
@@ -48,17 +53,23 @@ POLL_SECONDS = 20
 CANDLES = 120
 NOTIONAL_PER_TRADE = 2500.0
 MAX_OPEN_NOTIONAL = 9000.0
-TAKE_PROFIT = 0.0035
-STOP_LOSS = -0.0025
-MAX_HOLD_SECONDS = 45 * 60
-REENTRY_COOLDOWN_SECONDS = 300
+TAKE_PROFIT = 0.0060
+STOP_LOSS = -0.0035
+MAX_HOLD_SECONDS = 4 * 3600
+REENTRY_COOLDOWN_SECONDS = 1800
+MAX_ENTRIES_PER_DAY = 6
+MAX_ENTRIES_PER_SYMBOL_DAY = 3
+MIN_CROSS_GAP = 0.0005
+CROSS_RSI_MIN = 50.0
+CROSS_RSI_MAX = 65.0
 
 PROFIT_LOCK = 0.008
 LOSS_BRAKE = -0.004
 KILL_SWITCH = -0.015
 
 RSI_OVERBOUGHT = 70.0
-RSI_DIP_LEVEL = 35.0
+RSI_DIP_LEVEL = 30.0
+RSI_RECOVER_LEVEL = 35.0
 
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"
 
@@ -155,6 +166,8 @@ class State:
         self.positions = {}          # symbol -> {qty, entry, since, notional}
         self.rsi_was_dipped = {}     # symbol -> bool
         self.last_exit = {}          # symbol -> epoch of the last exit
+        self.entries_today = 0       # entries taken in this segment
+        self.entries_symbol = {}     # symbol -> entries in this segment
         self.load()
 
     def load(self):
@@ -172,6 +185,8 @@ class State:
         self.positions = data.get("positions", {}) or {}
         self.rsi_was_dipped = data.get("rsi_was_dipped", {}) or {}
         self.last_exit = data.get("last_exit", {}) or {}
+        self.entries_today = int(data.get("entries_today", 0))
+        self.entries_symbol = data.get("entries_symbol", {}) or {}
 
     def save(self):
         data = {
@@ -184,6 +199,8 @@ class State:
             "positions": self.positions,
             "rsi_was_dipped": self.rsi_was_dipped,
             "last_exit": self.last_exit,
+            "entries_today": self.entries_today,
+            "entries_symbol": self.entries_symbol,
         }
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -197,9 +214,9 @@ class State:
 
 
 def fetch_closes(symbol):
-    """Last CANDLES closed 1-minute closes from Coinbase, oldest
+    """Last CANDLES closed 5-minute closes from Coinbase, oldest
     first. The still-forming candle (first row) is dropped."""
-    url = "%s/products/%s/candles?granularity=60" % (COINBASE, symbol)
+    url = "%s/products/%s/candles?granularity=300" % (COINBASE, symbol)
     rows = http_json(url)
     rows = sorted(rows, key=lambda r: r[0])
     closes = [float(r[4]) for r in rows]
@@ -332,6 +349,8 @@ def governor(state):
         state.locked = False
         state.braked = False
         state.killed = False
+        state.entries_today = 0
+        state.entries_symbol = {}
         state.save()
         log("SEGMENT %s equity_start=%.2f" % (today, equity))
     day_ret = equity / state.equity_start - 1.0 if state.equity_start else 0.0
@@ -382,9 +401,13 @@ def check_exits(state, prices):
 def check_entries(state):
     if state.locked or state.braked or state.killed:
         return
+    if state.entries_today >= MAX_ENTRIES_PER_DAY:
+        return
     open_notional = sum(p.get("notional", 0.0) for p in state.positions.values())
     for symbol in SYMBOLS:
         if symbol in state.positions:
+            continue
+        if state.entries_symbol.get(symbol, 0) >= MAX_ENTRIES_PER_SYMBOL_DAY:
             continue
         if time.time() - state.last_exit.get(symbol, 0) < REENTRY_COOLDOWN_SECONDS:
             continue
@@ -395,27 +418,31 @@ def check_entries(state):
         except Exception as err:
             log("QUOTE FAILED %s err=%r" % (symbol, err))
             continue
-        if len(closes) < 30:
+        if len(closes) < 60:
             continue
         fast = ema_series(closes, 9)
         slow = ema_series(closes, 21)
+        trend = ema_series(closes, 50)
         rsi = rsi_last(closes)
         if rsi is None:
             continue
+        price = closes[-1]
         crossed = fast[-2] <= slow[-2] and fast[-1] > slow[-1]
+        cross_gap = (fast[-1] - slow[-1]) / slow[-1] if slow[-1] else 0.0
+        cross_signal = (crossed and CROSS_RSI_MIN <= rsi <= CROSS_RSI_MAX
+                        and price > trend[-1] and cross_gap >= MIN_CROSS_GAP)
         dipped = state.rsi_was_dipped.get(symbol, False)
         if rsi <= RSI_DIP_LEVEL:
             state.rsi_was_dipped[symbol] = True
             state.save()
             dipped = True
-        recovered = dipped and rsi > RSI_DIP_LEVEL
+        recovered = dipped and rsi > RSI_RECOVER_LEVEL
         if recovered:
             state.rsi_was_dipped[symbol] = False
             state.save()
-        signal = (crossed and rsi < RSI_OVERBOUGHT) or recovered
+        signal = cross_signal or recovered
         if not signal:
             continue
-        price = closes[-1]
         payload = place_order(state, symbol, "buy", notional=NOTIONAL_PER_TRADE)
         if payload is None:
             continue
@@ -426,10 +453,14 @@ def check_entries(state):
             "since": time.time(),
             "notional": NOTIONAL_PER_TRADE,
         }
+        state.entries_today += 1
+        state.entries_symbol[symbol] = state.entries_symbol.get(symbol, 0) + 1
         state.save()
         open_notional += NOTIONAL_PER_TRADE
-        log("ENTRY %s price=%.4f rsi=%.1f crossed=%s recovered=%s" % (
-            symbol, price, rsi, crossed, recovered))
+        log("ENTRY %s price=%.4f rsi=%.1f crossed=%s recovered=%s day_entries=%d" % (
+            symbol, price, rsi, cross_signal, recovered, state.entries_today))
+        if state.entries_today >= MAX_ENTRIES_PER_DAY:
+            return
 
 
 def main():
